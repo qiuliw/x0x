@@ -1,0 +1,142 @@
+name: Fork Release (WebRtcV1)
+
+on:
+  push:
+    branches: [release/binary-transport]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (avoid leading 'v' so upstream release.yml does not trigger)"
+        required: false
+        default: "webrtc-v0.67.0"
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: 1.95.0
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CMAKE_x86_64_unknown_linux_gnu: ${{ github.workspace }}/scripts/ci/cmake-policy-min.sh
+  CMAKE_aarch64_apple_darwin: ${{ github.workspace }}/scripts/ci/cmake-policy-min.sh
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64-gnu
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-release-${{ matrix.platform }}
+          cache-on-failure: true
+
+      - name: Ensure cmake is available
+        shell: bash
+        run: |
+          chmod +x scripts/ci/cmake-policy-min.sh
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Build release binaries (jemalloc + voice)
+        shell: bash
+        run: |
+          cargo build --locked --release \
+            --target "${{ matrix.target }}" \
+            --features "jemalloc,voice" \
+            --bin x0xd \
+            --bin x0x
+
+      - name: Smoke check and package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/${{ matrix.target }}/release"
+          "${BIN_DIR}/x0xd" --version
+          "${BIN_DIR}/x0x" --version
+
+          OUT_DIR="${RUNNER_TEMP}/dist-${{ matrix.platform }}"
+          mkdir -p "${OUT_DIR}"
+          ARCHIVE="x0x-${{ matrix.platform }}.tar.gz"
+          tar -C "${BIN_DIR}" -czf "${OUT_DIR}/${ARCHIVE}" x0x x0xd
+
+          cd "${OUT_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          fi
+          ls -lh "${OUT_DIR}"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: x0x-${{ matrix.platform }}
+          path: ${{ runner.temp }}/dist-${{ matrix.platform }}/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: x0x-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || 'webrtc-v0.67.0' }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          ls -lh
+
+          NOTES=$(cat <<EOF
+          Fork release built from \`${COMMIT_SHA}\` (\`release/binary-transport\`) with \`--features jemalloc,voice\`.
+
+          ### Included
+          - \`x0xd\` & \`x0x\` binaries for \`linux-x64-gnu\` and \`macos-arm64\`
+          - Owner-only \`GET /ws/webrtc?peer=<agent_id>&type=<data|audio|video|screen|rtcp>\` binary WebSocket endpoint enabled
+          EOF
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" *.tar.gz *.sha256 SHA256SUMS.txt --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" *.tar.gz *.sha256 SHA256SUMS.txt \
+              --title "x0x ${TAG} (WebRtcV1 WebSocket)" \
+              --notes "${NOTES}" \
+              --prerelease
+          fi
